@@ -22,6 +22,9 @@ The "How it works" tab on the site explains the checks each option has to pass.
   not depend on that. Whenever `data.json` stops short of the last complete
   hour, the page fetches the missing hours from the API itself and works out
   the same summary (`addHour` and `summarise` in `site/core.js`).
+- The hour in progress is built from the API's 5-minute buckets (`addFive`),
+  so the history the checks read ends at the last 5-minute mark. Twelve
+  5-minute buckets add up to the hourly one (same volumes, prices within 1 gp).
 - Live prices are checked every minute while the page is on screen, and again
   whenever you return to it.
 

@@ -144,7 +144,7 @@
         <li><b>Sell offers</b> sit just under the cheapest recent seller, and never above the last six hours' median.</li>
       </ul>
       <h3>How fresh it is</h3>
-      <p>Live prices are checked every minute while the page is on screen, and again the moment you come back to it. The hourly history behind the checks always runs up to the last complete hour: a scheduled job rebuilds it every hour, and if that job is late the page fetches the missing hours itself. The line at the top right shows both times.</p>
+      <p>Live prices are checked every minute while the page is on screen, and again the moment you come back to it. The 24-hour history behind the checks runs up to the last 5-minute mark: the page adds each 5-minute block of trades from the OSRS Wiki a minute or two after it closes, so the "last 4 hours" window always ends a few minutes ago and still covers a full 4 hours. A scheduled job also rebuilds the full history every hour, and if that job is late the page fetches the missing hours itself. The line at the top right shows both times.</p>
       <p class="muted">Nothing you type here leaves your browser. Cash, slots and hidden options are remembered on this device only.</p>
     </div>
   </section>

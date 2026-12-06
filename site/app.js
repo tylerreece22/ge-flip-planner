@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const API = 'https://prices.runescape.wiki/api/v1/osrs';
-  const HOUR = 3600;
+  const HOUR = 3600, FIVE = 300;
   const POLL = 60;              // seconds between live price checks while the page is on screen
   const $ = s => document.querySelector(s);
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -60,23 +60,42 @@
   }
 
   // The scheduled rebuild of data.json can run late or miss a run, so the page does not rely on it for
-  // anything time-sensitive: it picks up a newer data.json when there is one, and adds any hours the
-  // file is missing straight from the API.
+  // anything time-sensitive: it picks up a newer data.json when there is one, adds any complete hours the
+  // file is missing, and builds the hour in progress from the API's 5-minute buckets.
+  // A bucket is published a minute or two after it closes. An empty or short one is never taken as "no trades":
+  // a quiet 5 minutes still has well over a thousand items. It counts as not published yet, so if the API stalls
+  // the history stops where the real data stops and the stale-history warning can show.
+  const published = (j, min) => !!j && Object.keys(j).length >= min;
+  let early = new Map();                // 5-minute buckets fetched before the ones in front of them
+
   async function syncHistory(now) {
     if (now - data.generated > 70 * 60 && now - dataTried > 10 * 60) {
       dataTried = now;
-      try { const d = await getJson('data.json', 'no-cache'); if (d.generated > data.generated) data = d; } catch (e) { /* keep what we have */ }
+      try { const d = await getJson('data.json', 'no-cache'); if (d.generated > data.generated) { data = d; early = new Map(); } } catch (e) { /* keep what we have */ }
     }
     if (!data.hours) return;
-    const newest = Math.floor(now / HOUR) * HOUR - HOUR;            // start of the last complete hour
+    // Complete hours first. The newest one may not be published yet; its 5-minute buckets cover it meanwhile.
+    const newest = Math.floor(now / HOUR) * HOUR - HOUR;
     const starts = [];
     for (let t = Math.max(data.lastHour, newest - 23 * HOUR); t <= newest; t += HOUR) starts.push(t);
-    if (!starts.length) return;
-    const got = await Promise.all(starts.map(t => getJson(`${API}/1h?timestamp=${t}`, 'no-store').then(j => j.data, () => null)));
+    const hours = await Promise.all(starts.map(t => getJson(`${API}/1h?timestamp=${t}`, 'no-store').then(j => j.data, () => null)));
     for (let i = 0; i < starts.length; i++) {
-      // An hour is published a few minutes after it ends. Stop at the first one that is missing; the next check tries again.
-      if (!got[i] || Object.keys(got[i]).length < 500) break;
-      GE.addHour(data, starts[i], got[i]);
+      if (!published(hours[i], 500)) {
+        if (starts[i] === newest) break;                                        // just finished: use its 5-minute buckets
+        return;                                                                 // missing: try again next time
+      }
+      GE.addHour(data, starts[i], hours[i]);
+    }
+    // Then 5-minute buckets, for at most the two hours from data.lastHour on (the one just finished and this one).
+    for (let pass = 0; pass < 2; pass++) {
+      const hour = data.lastHour, p = data.partial, next = p && p.start === hour ? hour + p.got.length * FIVE : hour;
+      for (const t of early.keys()) if (t < next) early.delete(t);
+      const want = [];
+      for (let t = next; t < hour + HOUR && t + FIVE <= now; t += FIVE) if (!early.has(t)) want.push(t);
+      const got = await Promise.all(want.map(t => getJson(`${API}/5m?timestamp=${t}`, 'no-store').then(j => j.data, () => null)));
+      want.forEach((t, i) => { if (published(got[i], 200)) early.set(t, got[i]); });
+      for (let t = next; early.has(t); t += FIVE) { GE.addFive(data, t, early.get(t)); early.delete(t); }   // in order; a gap waits for the next check
+      if (data.lastHour === hour) return;                                       // the hour is still in progress
     }
   }
 
@@ -102,7 +121,7 @@
     if (!model) return;
     const now = Date.now() / 1000;
     const prices = liveError ? `Live prices unavailable, using prices from ${ago(now - model.generated)}` : `Prices live, checked ${ago(now - model.pricesAt)}`;
-    $('#status').innerHTML = `${esc(prices)} · hourly history up to ${esc(clock(model.historyAt))} · <button id="reload">Refresh</button>`;
+    $('#status').innerHTML = `${esc(prices)} · history up to ${esc(clock(model.historyAt))} · <button id="reload">Refresh</button>`;
     const behind = now - model.historyAt;                           // normally under an hour and a bit
     $('#banner').innerHTML = behind > 3 * HOUR
       ? `<div class="banner">⚠ The hourly history behind these checks stops ${esc(ago(behind))}, because neither the scheduled update nor this page could fetch anything newer. Live prices are still current, but treat the picks with more care.</div>` : '';

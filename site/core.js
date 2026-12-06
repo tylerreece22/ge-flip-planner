@@ -59,31 +59,57 @@
   // item id -> [avg instant-sell price, avg instant-buy price, sold-into-bids count, bought-from-asks count].
   // The summary the rules read is worked out here, so the page can add newer hours itself
   // (addHour) instead of waiting for the next scheduled rebuild.
-  const HOUR = 3600, KEEP_HOURS = 24;
+  //
+  // The hour in progress is built from the API's 5-minute buckets (addFive). While it has any, the history
+  // ends at its last 5-minute mark and every window keeps its full length: with a fraction f of the hour in,
+  // the windows reach back f of an hour less into the oldest complete hour, whose trades are counted
+  // in proportion (time-weighted). With no hour in progress (f = 0) this is exactly the hourly summary.
+  // Twelve 5-minute buckets add up to the hourly one: the same volumes, and prices within 1 gp.
+  const HOUR = 3600, FIVE = 300, KEEP_HOURS = 24;
 
-  function vwap(bs, pi, vi) {
+  /** Volume-weighted price and count over slots, each slot counted with weight k (0 to 1). */
+  function vwap(bs, ks, pi, vi) {
     let vol = 0, tot = 0;
-    for (const b of bs) if (b) { vol += b[vi]; tot += b[pi] * b[vi]; }
-    return vol ? [Math.round(tot / vol), vol] : [0, 0];
+    bs.forEach((b, j) => { if (b && ks[j] > 0) { vol += b[vi] * ks[j]; tot += b[pi] * b[vi] * ks[j]; } });
+    return vol ? [Math.round(tot / vol), Math.round(vol)] : [0, 0];
   }
 
-  /** Boil one item's hourly buckets (newest first, gaps undefined) down to:
+  /** Boil one item's buckets (newest first, gaps undefined) down to:
    *  w  three windows (last 4h, 4-12h ago, 12-24h ago), each [sell price, buy price, sold, bought]
    *  m  [median instant-buy, median instant-sell] over the last 6 hours that traded
    *  r  24h range [min buy, max buy, min sell, max sell]
-   *  v  24h volume [sold into bids, bought from asks] */
-  function summarise(b) {
+   *  v  24h volume [sold into bids, bought from asks]
+   *  Without `f`, b is 24 complete hours. With f (0 < f < 1), b[0] is the hour in progress, f of it done,
+   *  followed by up to 24 complete hours. */
+  function summarise(b, f) {
+    f = f > 0 && f < 1 ? f : 0;
+    const n = f ? KEEP_HOURS + 1 : KEEP_HOURS;
+    b = b.slice(0, n);
+    // Slot j covers [s, e) hours ago.
+    const span = j => (f ? (j === 0 ? [0, f] : [f + j - 1, f + j]) : [j, j + 1]);
+    const share = (j, a, c) => { const [s, e] = span(j); return Math.max(0, Math.min(e, c) - Math.max(s, a)) / (e - s); };
+    const ks = (a, c) => b.map((_, j) => share(j, a, c));
     const w = [[0, 4], [4, 12], [12, 24]].map(([a, c]) => {
-      const x = b.slice(a, c), lo = vwap(x, 0, 2), hi = vwap(x, 1, 3);
+      const k = ks(a, c), lo = vwap(b, k, 0, 2), hi = vwap(b, k, 1, 3);
       return [lo[0], hi[0], lo[1], hi[1]];
     });
+    // Medians and ranges use whole slots: one counts if at least half an hour of it is inside the last 24 hours,
+    // so a few minutes of trades never stand in for a full hour's price.
     const his = [], los = [];
+    b.forEach((x, j) => {
+      if (!x) return;
+      const [s, e] = span(j);
+      if (Math.min(e, 24) - s < 0.5) return;
+      if (x[1]) his.push(x[1]);
+      if (x[0]) los.push(x[0]);
+    });
+    const day = ks(0, 24);
     let lv = 0, hv = 0;
-    for (const x of b) if (x) { if (x[1]) his.push(x[1]); if (x[0]) los.push(x[0]); lv += x[2]; hv += x[3]; }
+    b.forEach((x, j) => { if (x) { lv += x[2] * day[j]; hv += x[3] * day[j]; } });
     return {
       w, m: [median(his.slice(0, 6)), median(los.slice(0, 6))],
       r: [his.length ? Math.min(...his) : 0, his.length ? Math.max(...his) : 0, los.length ? Math.min(...los) : 0, los.length ? Math.max(...los) : 0],
-      v: [lv, hv],
+      v: [Math.round(lv), Math.round(hv)],
     };
   }
 
@@ -100,17 +126,62 @@
     data.hours.unshift(h);
     if (data.hours.length > KEEP_HOURS) data.hours.length = KEEP_HOURS;
     data.lastHour = start + HOUR;
+    if (data.partial && data.partial.start < data.lastHour) data.partial = null;   // that hour is complete now
     return true;
+  }
+
+  /** Add the 5-minute bucket starting at `start` (the API's /5m response data) to the hour in progress,
+   *  which is always the hour starting at data.lastHour. Buckets must arrive in order, so the hour in progress
+   *  is always its first few buckets with no gap. Once all twelve are in, the hour is complete and moves into data.hours.
+   *  Returns false if the bucket is not the next one the hour in progress needs. */
+  function addFive(data, start, api) {
+    if (!data.hours) return false;
+    let p = data.partial;
+    if (!p || p.start !== data.lastHour) p = data.partial = { start: data.lastHour, got: [], sums: {} };
+    if (start !== p.start + p.got.length * FIVE) return false;
+    p.got.push(start);
+    for (const id in api) {
+      const x = api[id];
+      if (!x || !data.items[id]) continue;
+      const a = p.sums[id] || (p.sums[id] = [0, 0, 0, 0]);   // [sell price × count, count sold, buy price × count, count bought]
+      if (x.avgLowPrice && x.lowPriceVolume) { a[0] += x.avgLowPrice * x.lowPriceVolume; a[1] += x.lowPriceVolume; }
+      if (x.avgHighPrice && x.highPriceVolume) { a[2] += x.avgHighPrice * x.highPriceVolume; a[3] += x.highPriceVolume; }
+    }
+    if (p.got.length === HOUR / FIVE) addHour(data, p.start, partialApi(p));
+    return true;
+  }
+
+  /** The hour in progress, shaped like an /1h response. */
+  function partialApi(p) {
+    const out = {};
+    for (const id in p.sums) {
+      const a = p.sums[id];
+      out[id] = { avgLowPrice: a[1] ? Math.round(a[0] / a[1]) : 0, lowPriceVolume: a[1], avgHighPrice: a[3] ? Math.round(a[2] / a[3]) : 0, highPriceVolume: a[3] };
+    }
+    return out;
+  }
+
+  /** Where the history ends: the last 5-minute mark of the hour in progress, or the last complete hour. */
+  function historyEnd(data) {
+    const p = data.partial;
+    return p && p.start === data.lastHour && p.got.length ? p.start + p.got.length * FIVE : data.lastHour || data.generated;
   }
 
   /** Turn data.json into a model. `now` is seconds since the epoch. */
   function load(data, now) {
-    const items = new Map(), hs = data.hours;
+    const items = new Map(), p = data.partial;
+    let hs = data.hours, f = 0;
+    if (hs && p && p.start === data.lastHour && p.got.length) {
+      const api = partialApi(p), h = {};
+      for (const id in api) { const x = api[id]; h[id] = [x.avgLowPrice, x.avgHighPrice, x.lowPriceVolume, x.highPriceVolume]; }
+      hs = [h].concat(hs);
+      f = (historyEnd(data) - p.start) / HOUR;
+    }
     for (const id in data.items) {
       const r = data.items[id];
-      items.set(+id, makeItem(id, hs ? Object.assign({}, r, summarise(hs.map(h => h[id]))) : r));
+      items.set(+id, makeItem(id, hs ? Object.assign({}, r, summarise(hs.map(h => h[id]), f)) : r));
     }
-    return { generated: data.generated, historyAt: data.lastHour || data.generated, now: now || data.generated, pricesAt: data.generated, live: false, items, sets: data.sets };
+    return { generated: data.generated, historyAt: historyEnd(data), now: now || data.generated, pricesAt: data.generated, live: false, items, sets: data.sets };
   }
 
   /** Overlay the API's live /latest response on top of the scraped data. */
@@ -439,5 +510,5 @@
     return Math.round(x * mult);
   }
 
-  return { FLOOR, tax, net, breakEven, load, addHour, summarise, applyLive, opportunities, sized, plan, pickPlan, priceCheck, bidPrice, askPrice, payPrice, quickSell, fmt, gp, parseCash, median };
+  return { FLOOR, tax, net, breakEven, load, addHour, addFive, historyEnd, summarise, applyLive, opportunities, sized, plan, pickPlan, priceCheck, bidPrice, askPrice, payPrice, quickSell, fmt, gp, parseCash, median };
 });

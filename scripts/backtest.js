@@ -161,6 +161,8 @@ function simulate(o, qty, T, Hc) {
 }
 
 // ---- Run it -------------------------------------------------------------------------------
+// Other scripts can require this file to reuse the snapshot and fill simulation (see module.exports).
+function main() {
 const first = hourStamps[0] + 24 * HOUR, last = hourStamps[hourStamps.length - 1] + HOUR;
 const grid = []; for (let t = Math.ceil(first / (4 * HOUR)) * 4 * HOUR; t <= last; t += 4 * HOUR) grid.push(t);
 const fmt = GE.fmt, pct = x => (x * 100).toFixed(0) + '%';
@@ -194,7 +196,7 @@ for (const T of grid) {
   }
 }
 if (process.env.DUMP) fs.writeFileSync(process.env.DUMP, JSON.stringify(each));
-if (process.env.ONLY_OPTIONS) process.exit(0);
+if (process.env.ONLY_OPTIONS) return;
 const ok = x => x.conf > 0;
 table('EVERY OPTION THAT PASSES THE CHECKS (8-hour check-in, suggested size)', each.filter(ok), [
   ['All', () => true], ['Packing sets', x => x.type === 'pack'], ['Unpacking sets', x => x.type === 'unpack'], ['Plain flips', x => x.type === 'flip'],
@@ -242,3 +244,7 @@ const done = each.filter(x => ok(x) && x.buyHours !== null);
 console.log(`\nFILL TIMES (passing options, 8-hour check-in): ${pct(done.length / each.filter(ok).length)} of buy orders filled completely within 16 hours; of those, half were done within ${quant(done.map(x => x.buyHours), 0.5)}h and 90% within ${quant(done.map(x => x.buyHours), 0.9)}h.`);
 const sold = each.filter(x => ok(x) && x.sellHours !== null);
 console.log(`${pct(sold.length / each.filter(ok).length)} bought and sold everything within 40 hours without dumping; half of those were finished within ${quant(sold.map(x => x.sellHours), 0.5)}h.`);
+}
+
+if (require.main === module) main();
+else module.exports = { GE, H, D, HOUR, hourStamps, dayStamps, mapping, keep, limitOf, snapshot, modelAt, simulate };
